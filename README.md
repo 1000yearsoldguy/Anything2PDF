@@ -1,5 +1,9 @@
 # Anything2PDF
 
+<p align="center">
+  <img src="assets/banner.png" alt="Anything2PDF — Any file. One PDF." width="100%">
+</p>
+
 A dependency-light Python utility that converts a single file or an entire folder of documents, images, and text files to PDF.
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -7,7 +11,7 @@ A dependency-light Python utility that converts a single file or an entire folde
 
 ## Overview
 
-`Program.py` is a standalone command-line and importable Python script that turns mixed folders of Word, Excel, PowerPoint, OpenDocument, image, and text files into PDFs. It uses LibreOffice in headless mode when available and falls back to installed Microsoft Office via PowerShell COM automation on Windows. Existing PDFs are copied, recursive folder structure is preserved, and each run ends with a conversion summary.
+`Anything2PDF.py` is a standalone command-line and importable Python script that turns mixed folders of Word, Excel, PowerPoint, OpenDocument, image, and text files into PDFs. It uses LibreOffice in headless mode when available and falls back to installed Microsoft Office via PowerShell COM automation on Windows. Existing PDFs are copied, recursive folder structure is preserved, and each run ends with a conversion summary.
 
 ## Features
 
@@ -92,14 +96,14 @@ cd Anything2PDF
 pip install "pillow>=9.2" "fpdf2>=2.7"
 ```
 
-No build or packaging step is required; `Program.py` is a standalone script.
+No build or packaging step is required; `Anything2PDF.py` is a standalone script.
 
 ## Usage
 
 ### Command Line
 
 ```bash
-python Program.py <input_path> [output_path]
+python Anything2PDF.py <input_path> [output_path]
 ```
 
 - `<input_path>` — file or folder to convert. Surround paths containing spaces with quotes. Leading/trailing spaces, double quotes, and single quotes are stripped from the supplied path.
@@ -113,26 +117,26 @@ python Program.py <input_path> [output_path]
 Run without arguments to be prompted for an input path (output uses the default location):
 
 ```bash
-python Program.py
+python Anything2PDF.py
 ```
 
 ### Examples
 
 ```bash
 # Convert an entire folder recursively (default output: MyDocs/pdf_output)
-python Program.py "C:\Users\me\Documents\MyDocs"
+python Anything2PDF.py "C:\Users\me\Documents\MyDocs"
 
 # Convert one file to a specific PDF path
-python Program.py "C:\Users\me\report.docx" "C:\Users\me\Desktop\report.pdf"
+python Anything2PDF.py "C:\Users\me\report.docx" "C:\Users\me\Desktop\report.pdf"
 
 # Convert a folder into a custom output directory
-python Program.py "./incoming" "./converted"
+python Anything2PDF.py "./incoming" "./converted"
 ```
 
 ### Python API
 
 ```python
-from Program import convert_target_to_pdf
+from Anything2PDF import convert_target_to_pdf
 
 convert_target_to_pdf("path/to/input", "path/to/output")
 ```
@@ -140,7 +144,7 @@ convert_target_to_pdf("path/to/input", "path/to/output")
 `convert` is provided as an alias for `convert_target_to_pdf`:
 
 ```python
-from Program import convert
+from Anything2PDF import convert
 
 convert("path/to/input")
 ```
@@ -165,8 +169,11 @@ convert_target_to_pdf(target_path: str, output_root: str | None = None, recursiv
 
 ```text
 Anything2PDF/
-├── Program.py   # Converter script (CLI and importable API)
-└── README.md    # Project documentation
+├── Anything2PDF.py      # Converter script (CLI and importable API)
+├── README.md            # Project documentation
+└── assets/
+    ├── banner.png       # Repository banner
+    └── banner.html      # Banner source
 ```
 
 ## Output Notes
