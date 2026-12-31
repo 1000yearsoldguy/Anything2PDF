@@ -1,7 +1,5 @@
-"""Fast Anything2PDF. Single file.
-
+"""Anything2PDF.py - Convert any supported file to PDF on Windows, Linux, or macOS.
 pip install pillow fpdf2
-
 usage: python Anything2PDF.py INPUT [OUTPUT_DIR_or_FILE.pdf] [--skip]
 """
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
