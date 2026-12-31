@@ -1,64 +1,73 @@
+"""Fast Anything2PDF. Single file.
+
+pip install pillow fpdf2
+
+usage: python Anything2PDF.py INPUT [OUTPUT_DIR_or_FILE.pdf] [--skip]
+"""
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
+import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 OFFICE_EXTS = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 TEXT_EXTS = {".txt", ".md", ".csv", ".log"}
-
 WORD_EXTS = {".doc", ".docx", ".odt"}
 EXCEL_EXTS = {".xls", ".xlsx", ".ods"}
 PPT_EXTS = {".ppt", ".pptx", ".odp"}
 
-# Windows fallback: use installed Microsoft Office via PowerShell COM (no extra packages).
-COM_SCRIPTS = {
-    "word": r"""
+# One app start per type, many files. WPS Office is the second choice.
+PS_TEMPLATE = r"""
 $ErrorActionPreference = 'Stop'
-$app = New-Object -ComObject Word.Application
-$app.Visible = $false
-$app.DisplayAlerts = 0
+$app = $null
+foreach ($id in @(__IDS__)) { try { $app = New-Object -ComObject $id; break } catch {} }
+if (-not $app) { exit 2 }
+$jobs = Get-Content -Raw -Encoding UTF8 $env:PDF_JOBS | ConvertFrom-Json
 try {
-    $doc = $app.Documents.Open($env:PDF_SRC, $false, $true, $false)
-    try { $doc.ExportAsFixedFormat($env:PDF_DST, 17) }
-    finally { try { $doc.Close($false) } catch {} }
+    __SETUP__
+    foreach ($j in $jobs) {
+        $d = $null
+        try { __CONVERT__ } catch {} finally { if ($d) { try { __CLOSE__ } catch {} } }
+    }
 }
-finally {
-    try { $app.Quit() } catch {}
-    try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app) } catch {}
+finally { __QUIT__ }
+"""
+
+# ids, setup, convert, close, quit. Dummy password = locked file fails, no popup.
+APPS = {
+    "word": (
+        "'Word.Application','KWps.Application'",
+        "$app.Visible = $false; $app.DisplayAlerts = 0",
+        "$d = $app.Documents.Open($j.src, $false, $true, $false, 'x'); $d.ExportAsFixedFormat($j.dst, 17)",
+        "$d.Close($false)",
+        "try { $app.Quit() } catch {}",
+    ),
+    "excel": (
+        "'Excel.Application','KET.Application'",
+        "$app.Visible = $false; $app.DisplayAlerts = $false",
+        "$d = $app.Workbooks.Open($j.src, 0, $true, [Type]::Missing, 'x'); $d.ExportAsFixedFormat(0, $j.dst)",
+        "$d.Close($false)",
+        "try { $app.Quit() } catch {}",
+    ),
+    "powerpoint": (
+        "'PowerPoint.Application','KWPP.Application'",
+        "",
+        "$d = $app.Presentations.Open($j.src, $true, $false, $false); $d.SaveAs($j.dst, 32)",
+        "$d.Close()",
+        # PowerPoint is shared with the user's window: quit only if nothing is open.
+        "try { if ($app.Presentations.Count -eq 0) { $app.Quit() } } catch {}",
+    ),
 }
-""",
-    "excel": r"""
-$ErrorActionPreference = 'Stop'
-$app = New-Object -ComObject Excel.Application
-$app.Visible = $false
-$app.DisplayAlerts = $false
-try {
-    $wb = $app.Workbooks.Open($env:PDF_SRC, 0, $true)
-    try { $wb.ExportAsFixedFormat(0, $env:PDF_DST) }
-    finally { try { $wb.Close($false) } catch {} }
-}
-finally {
-    try { $app.Quit() } catch {}
-    try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app) } catch {}
-}
-""",
-    "powerpoint": r"""
-$ErrorActionPreference = 'Stop'
-$app = New-Object -ComObject PowerPoint.Application
-try {
-    $pres = $app.Presentations.Open($env:PDF_SRC, $true, $false, $false)
-    try { $pres.SaveAs($env:PDF_DST, 32) }
-    finally { try { $pres.Close() } catch {} }
-}
-finally {
-    try { $app.Quit() } catch {}
-    try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app) } catch {}
-}
-""",
-}
+
+FILE_TIMEOUT = 180  # seconds per file, same as the original
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _get_default_printer() -> str | None:
@@ -125,10 +134,18 @@ def has_ms_office(ext: str) -> bool:
     if os.name != "nt" or not app:
         return False
     exe = {"word": "WINWORD.EXE", "excel": "EXCEL.EXE", "powerpoint": "POWERPNT.EXE"}[app]
+    progid = {"word": "Word.Application", "excel": "Excel.Application", "powerpoint": "PowerPoint.Application"}[app]
     try:
         import winreg
     except ImportError:
         return False
+    # Click-to-Run often leaves App Paths entries without a default value, but the
+    # COM ProgID is registered whenever the Office app is actually installed.
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{progid}\CLSID"):
+            return True
+    except OSError:
+        pass
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         try:
             with winreg.OpenKey(
@@ -139,68 +156,28 @@ def has_ms_office(ext: str) -> bool:
                 return True
         except OSError:
             continue
+    for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 r"C:\Program Files", r"C:\Program Files (x86)"):
+        if not root:
+            continue
+        office = Path(root) / "Microsoft Office"
+        for rel in ("root/Office16", "Office16", "root/Office15", "Office15"):
+            if (office / rel / exe).is_file():
+                return True
     return False
 
 
-def convert_with_ms_office(src: Path, dst: Path) -> bool:
-    app = office_com_app(src.suffix.lower())
-    if not app or not has_ms_office(src.suffix.lower()):
-        return False
-    powershell = shutil.which("powershell") or shutil.which("pwsh")
-    if not powershell:
-        return False
-    env = {**os.environ, "PDF_SRC": str(src), "PDF_DST": str(dst)}
-    try:
-        result = subprocess.run(
-            [
-                powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-Command", COM_SCRIPTS[app],
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=180,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and dst.is_file() and dst.stat().st_size > 0
-
-
-def convert_office_with_lo(src: Path, dst: Path, soffice: str, profile_uri: str) -> bool:
-    try:
-        result = subprocess.run(
-            [
-                soffice, f"-env:UserInstallation={profile_uri}", "--headless", "--norestore",
-                "--convert-to", "pdf", "--outdir", str(dst.parent), str(src),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    out = dst.parent / f"{src.stem}.pdf"
-    return result.returncode == 0 and out.is_file() and out.stat().st_size > 0
-
-
-def convert_office_to_pdf(src: Path, dst: Path, soffice: str | None, profile_uri: str) -> bool:
-    if soffice and convert_office_with_lo(src, dst, soffice, profile_uri):
-        out = dst.parent / f"{src.stem}.pdf"
-        if out != dst:
-            out.replace(dst)
-        return True
-    return convert_with_ms_office(src, dst)
-
-
 def convert_image_to_pdf(src: Path, dst: Path) -> bool:
-    from PIL import Image
+    from PIL import Image, ImageOps, ImageSequence
 
     with Image.open(src) as img:
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        img.save(dst, "PDF", resolution=150.0)
+        pages = []
+        for frame in ImageSequence.Iterator(img):
+            rgba = ImageOps.exif_transpose(frame).convert("RGBA")
+            page = Image.new("RGB", rgba.size, "white")
+            page.paste(rgba, mask=rgba.getchannel("A"))
+            pages.append(page)
+    pages[0].save(dst, "PDF", resolution=150.0, save_all=True, append_images=pages[1:])
     return True
 
 
@@ -231,88 +208,212 @@ def collect_files(target: Path, recursive: bool = True) -> list[Path]:
     return [p for p in target.iterdir() if p.is_file()]
 
 
-def convert_target_to_pdf(target_path: str, output_root: str | None = None, recursive: bool = True) -> None:
-    target = Path(target_path.strip().strip('"').strip("'")).expanduser().resolve()
+def ok(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def kill_tree(proc: subprocess.Popen):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                       capture_output=True, creationflags=NO_WINDOW)
+    else:
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def run_watched(cmd: list, jobs: list, env: dict | None = None) -> list:
+    """Run an engine. If no new PDF appears for FILE_TIMEOUT seconds, kill it,
+    give up on the stuck file and return the jobs still waiting."""
+    try:
+        proc = subprocess.Popen(
+            cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW, start_new_session=os.name != "nt")
+    except OSError:
+        return []
+    count, last = 0, time.monotonic()
+    while proc.poll() is None:
+        time.sleep(0.2)
+        now = sum(complete(t) for _, t in jobs)
+        if now != count:
+            count, last = now, time.monotonic()
+        elif time.monotonic() - last > FILE_TIMEOUT:
+            kill_tree(proc)
+            return [j for j in jobs if not complete(j[1])][1:]
+    return []
+
+
+def com_batch(app: str, jobs: list, work: Path):
+    """jobs = [(src, tmp_pdf)]. Success is judged by the files that appear."""
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if not powershell:
+        return
+    script = PS_TEMPLATE
+    for key, value in zip(("IDS", "SETUP", "CONVERT", "CLOSE", "QUIT"), APPS[app]):
+        script = script.replace(f"__{key}__", value)
+    job_file = work / f"{app}.json"
+    while jobs:
+        job_file.write_text(json.dumps([{"src": str(s), "dst": str(d)} for s, d in jobs]),
+                            encoding="utf-8")
+        jobs = run_watched(
+            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", script], jobs, {**os.environ, "PDF_JOBS": str(job_file)})
+
+
+def lo_batch(soffice: str, jobs: list, work: Path):
+    """jobs = [(src, tmp_pdf)]. tmp_pdf stems are unique, so no name clashes."""
+    attempt = 0
+    while jobs:
+        folder = work / str(attempt)  # fresh profile after a kill
+        folder.mkdir(parents=True)
+        # 50 per run: Windows limits command line length.
+        batch, rest, staged = jobs[:50], jobs[50:], []
+        for src, tmp in batch:
+            try:
+                staged.append(shutil.copy(src, folder / f"{tmp.stem}{src.suffix}"))
+            except OSError:
+                pass  # reported as FAIL later
+        left = run_watched(
+            [soffice, f"-env:UserInstallation={(folder / 'profile').as_uri()}",
+             "--headless", "--norestore", "--convert-to", "pdf",
+             "--outdir", str(batch[0][1].parent), *map(str, staged)], batch) if staged else []
+        jobs = left + rest
+        attempt += 1
+
+
+def convert_office(jobs: list, work: Path):
+    """MS Office / WPS first (Windows), LibreOffice for whatever is left."""
+    work.mkdir()
+    if os.name == "nt":
+        groups = {}
+        for src, tmp in jobs:
+            groups.setdefault(office_com_app(src.suffix.lower()), []).append((src, tmp))
+        old_printer = _use_local_printer()
+        try:
+            with ThreadPoolExecutor(3) as pool:  # Word, Excel, PowerPoint side by side
+                list(pool.map(lambda g: com_batch(g[0], g[1], work), groups.items()))
+        finally:
+            if old_printer:
+                _set_default_printer(old_printer)
+
+    left = [j for j in jobs if not complete(j[1])]
+    soffice = find_soffice()
+    if left and soffice:
+        n = min(4, os.cpu_count() or 1, len(left))
+        with ThreadPoolExecutor(n) as pool:
+            list(pool.map(lambda i: lo_batch(soffice, left[i::n], work / f"lo{i}"), range(n)))
+
+
+def complete(path: Path) -> bool:
+    """A finished PDF ends with %%EOF."""
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 32))
+            return b"%%EOF" in f.read()
+    except OSError:
+        return False
+
+
+def light(src: Path, tmp: Path):
+    ext = src.suffix.lower()
+    if ext == ".pdf":
+        shutil.copy2(src, tmp)
+    elif ext in IMAGE_EXTS:
+        convert_image_to_pdf(src, tmp)
+    else:
+        convert_text_to_pdf(src, tmp)
+
+
+def convert_target_to_pdf(target_path: str, output_root: str | None = None, recursive: bool = True,
+                          skip_old: bool = False) -> None:
+    target = Path(target_path.strip().strip("\"'")).expanduser().resolve()
     if not target.exists():
         print(f"Path not found: {target}")
         return
+    root = target.parent if target.is_file() else target
+    out = Path(output_root).expanduser().resolve() if output_root else root / "pdf_output"
+    single = target.is_file() and out.suffix.lower() == ".pdf"
+    supported = OFFICE_EXTS | IMAGE_EXTS | TEXT_EXTS | {".pdf"}
 
-    base_input_dir = target.parent if target.is_file() else target
-    out_root = Path(output_root).expanduser().resolve() if output_root else (base_input_dir / "pdf_output")
-    explicit_pdf = target.is_file() and out_root.suffix.lower() == ".pdf"
-    if explicit_pdf:
-        out_root.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        out_root.mkdir(parents=True, exist_ok=True)
+    jobs, used, skipped = [], set(), 0
+    files = [target] if target.is_file() else sorted(collect_files(target, recursive=recursive))
+    for src in files:
+        if out in src.parents or src.name.startswith("~$"):  # output and Office lock files
+            continue
+        if src.suffix.lower() not in supported:
+            print(f"[SKIP]    {src.name} (unsupported type: {src.suffix.lower() or 'none'})")
+            skipped += 1
+            continue
+        dst = out if single else out / src.parent.relative_to(root) / f"{src.stem}.pdf"
+        n = 0
+        while not single and str(dst).lower() in used:  # same stem must not overwrite
+            n += 1
+            dst = dst.with_name(f"{src.stem}_{src.suffix[1:]}{n if n > 1 else ''}.pdf")
+        used.add(str(dst).lower())
+        if skip_old and ok(dst) and dst.stat().st_mtime >= src.stat().st_mtime:
+            print(f"[UP-TO-DATE] {src.name}")
+        else:
+            jobs.append((src, dst))
 
-    soffice = find_soffice()
-    profile_dir = Path(tempfile.mkdtemp(prefix="pdf_office_")) if soffice else None
-    profile_uri = profile_dir.as_uri() if profile_dir else ""
-    files = collect_files(target, recursive=recursive)
-    # Office COM shows a "Printer Setup" dialog when the default printer is offline/network.
-    restore_printer = (
-        _use_local_printer()
-        if os.name == "nt" and not soffice and any(f.suffix.lower() in OFFICE_EXTS for f in files)
-        else None
-    )
+    done = 0
+    lock = threading.Lock()  # logs come from several threads
 
-    converted = 0
-    skipped = 0
-
-    try:
-        for src in files:
-            # Avoid re-converting files already inside the output folder
-            if out_root in src.parents:
-                continue
-
-            if explicit_pdf:
-                dst_dir = out_root.parent
-                dst_pdf = out_root
-            else:
-                rel_parent = Path(".") if target.is_file() else src.parent.relative_to(base_input_dir)
-                dst_dir = out_root / rel_parent
-                dst_dir.mkdir(parents=True, exist_ok=True)
-                dst_pdf = dst_dir / f"{src.stem}.pdf"
-
-            ext = src.suffix.lower()
+    def report(src: Path, tmp: Path, dst: Path, error=None):
+        nonlocal done, skipped
+        ext = src.suffix.lower()
+        with lock:
             try:
-                if ext == ".pdf":
-                    shutil.copy2(src, dst_pdf)
-                    print(f"[COPIED]  {src.name} -> {dst_pdf}")
-                    converted += 1
-                elif ext in IMAGE_EXTS:
-                    convert_image_to_pdf(src, dst_pdf)
-                    print(f"[IMG->PDF] {src.name} -> {dst_pdf}")
-                    converted += 1
-                elif ext in TEXT_EXTS:
-                    convert_text_to_pdf(src, dst_pdf)
-                    print(f"[TXT->PDF] {src.name} -> {dst_pdf}")
-                    converted += 1
-                elif ext in OFFICE_EXTS:
-                    if not soffice and not has_ms_office(ext):
-                        print(f"[SKIP]    {src.name} (install Microsoft Office or LibreOffice to convert this type)")
-                        skipped += 1
-                        continue
-                    if convert_office_to_pdf(src, dst_pdf, soffice, profile_uri):
-                        print(f"[DOC->PDF] {src.name} -> {dst_pdf}")
-                        converted += 1
-                    else:
-                        print(f"[FAIL]    {src.name} (Office conversion failed)")
-                        skipped += 1
+                if error:
+                    raise error
+                if tmp.is_file() and (ext == ".pdf" or (complete(tmp) if ext in OFFICE_EXTS else ok(tmp))):
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tmp, dst)  # engine may still hold tmp, so copy
+                    tag = ("[COPIED] " if ext == ".pdf" else "[IMG->PDF]" if ext in IMAGE_EXTS
+                           else "[TXT->PDF]" if ext in TEXT_EXTS else "[DOC->PDF]")
+                    print(f"{tag} {src.name} -> {dst}", flush=True)
+                    done += 1
+                    return
+                if not find_soffice() and not has_ms_office(ext):
+                    print(f"[SKIP]    {src.name} (install Microsoft Office or LibreOffice to convert this type)")
                 else:
-                    print(f"[SKIP]    {src.name} (unsupported type: {ext or 'none'})")
-                    skipped += 1
+                    print(f"[FAIL]    {src.name} (Office conversion failed)", flush=True)
             except Exception as exc:
-                print(f"[ERROR]   {src.name}: {exc}")
-                skipped += 1
-    finally:
-        if profile_dir:
-            shutil.rmtree(profile_dir, ignore_errors=True)
-        if restore_printer:
-            _set_default_printer(restore_printer)
+                print(f"[ERROR]   {src.name}: {exc}", flush=True)
+            skipped += 1
 
-    print(f"\nDone. Converted/copied: {converted}, Skipped/failed: {skipped}")
-    print(f"{'Output file' if explicit_pdf else 'Output directory'}: {out_root}")
+    with tempfile.TemporaryDirectory(prefix="a2p_", ignore_cleanup_errors=True) as folder:
+        work = Path(folder)
+        pdfs = work / "pdf"
+        pdfs.mkdir()
+        tasks = [(src, pdfs / f"{i}.pdf", dst) for i, (src, dst) in enumerate(jobs)]
+        office = [t for t in tasks if t[0].suffix.lower() in OFFICE_EXTS]
+
+        # Images and text run on all cores while office engines work.
+        with ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as pool:
+            for src, tmp, dst in tasks:
+                if src.suffix.lower() not in OFFICE_EXTS:
+                    pool.submit(light, src, tmp).add_done_callback(
+                        lambda f, t=(src, tmp, dst): report(*t, error=f.exception()))
+            # Watch the temp folder and log each Office file as soon as it is ready.
+            if office:
+                with ThreadPoolExecutor(1) as runner:
+                    job = runner.submit(convert_office, [(s, t) for s, t, _ in office], work / "office")
+                    pending, sizes = list(office), {}
+                    while pending:
+                        finished = job.done()
+                        for t in pending[:]:
+                            tmp = t[1]
+                            if not finished:
+                                size = tmp.stat().st_size if tmp.is_file() else 0
+                                stable = size and sizes.get(tmp) == size
+                                sizes[tmp] = size
+                                if not (stable and complete(tmp)):
+                                    continue
+                            report(*t, error=job.exception() if finished and not complete(tmp) else None)
+                            pending.remove(t)
+                        if pending:
+                            time.sleep(0.2)
+
+    print(f"\nDone. Converted/copied: {done}, Skipped/failed: {skipped}")
 
 
 convert = convert_target_to_pdf
@@ -321,12 +422,7 @@ convert = convert_target_to_pdf
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    if len(sys.argv) > 1:
-        raw_path = sys.argv[1]
-        output_path = sys.argv[2] if len(sys.argv) > 2 else None
-    else:
-        raw_path = input("Paste file or folder path: ").strip()
-        output_path = None
-    if not raw_path:
-        sys.exit(0)
-    convert_target_to_pdf(raw_path, output_path, recursive=True)
+    args = [a for a in sys.argv[1:] if a != "--skip"]
+    path = args[0] if args else input("Paste file or folder path: ").strip()
+    if path:
+        convert_target_to_pdf(path, args[1] if len(args) > 1 else None, skip_old="--skip" in sys.argv)
