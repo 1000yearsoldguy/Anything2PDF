@@ -61,6 +61,35 @@ finally {
 }
 
 
+def _get_default_printer() -> str | None:
+    try:
+        import ctypes
+        size = ctypes.c_ulong(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        return buf.value if ctypes.WinDLL("winspool.drv").GetDefaultPrinterW(buf, ctypes.byref(size)) else None
+    except (AttributeError, OSError):
+        return None
+
+
+def _set_default_printer(name: str) -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.WinDLL("winspool.drv").SetDefaultPrinterW(name))
+    except (AttributeError, OSError):
+        return False
+
+
+def _use_local_printer() -> str | None:
+    """Point Office COM at a local virtual printer; return the old default to restore."""
+    original = _get_default_printer()
+    if not original:
+        return None
+    for candidate in ("Microsoft Print to PDF", "Microsoft XPS Document Writer"):
+        if candidate != original and _set_default_printer(candidate):
+            return original
+    return None
+
+
 def find_soffice() -> str | None:
     for candidate in ("soffice", "libreoffice"):
         found = shutil.which(candidate)
@@ -220,6 +249,12 @@ def convert_target_to_pdf(target_path: str, output_root: str | None = None, recu
     profile_dir = Path(tempfile.mkdtemp(prefix="pdf_office_")) if soffice else None
     profile_uri = profile_dir.as_uri() if profile_dir else ""
     files = collect_files(target, recursive=recursive)
+    # Office COM shows a "Printer Setup" dialog when the default printer is offline/network.
+    restore_printer = (
+        _use_local_printer()
+        if os.name == "nt" and not soffice and any(f.suffix.lower() in OFFICE_EXTS for f in files)
+        else None
+    )
 
     converted = 0
     skipped = 0
@@ -273,6 +308,8 @@ def convert_target_to_pdf(target_path: str, output_root: str | None = None, recu
     finally:
         if profile_dir:
             shutil.rmtree(profile_dir, ignore_errors=True)
+        if restore_printer:
+            _set_default_printer(restore_printer)
 
     print(f"\nDone. Converted/copied: {converted}, Skipped/failed: {skipped}")
     print(f"{'Output file' if explicit_pdf else 'Output directory'}: {out_root}")
